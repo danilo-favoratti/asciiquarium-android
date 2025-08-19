@@ -19,15 +19,20 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.ExperimentalTextApi
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.isActive
 import kotlin.math.PI
+import kotlin.math.ceil
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
 
+@OptIn(ExperimentalTextApi::class)
 @Composable
 fun Asciiquarium(
     modifier: Modifier = Modifier.fillMaxSize(),
@@ -44,7 +49,20 @@ fun Asciiquarium(
         contentAlignment = Alignment.TopStart
     ) {
         val density = LocalDensity.current
-        val fontPx = with(density) { 16.sp.toPx() }
+        val fontSp = 16.sp
+        val fontPx = with(density) { fontSp.toPx() }
+        val textMeasurer = rememberTextMeasurer()
+
+        // Measure the actual monospace glyph width (don’t assume = font size)
+        val charW = remember(fontPx) {
+            textMeasurer
+                .measure(
+                    AnnotatedString("~"),
+                    style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = fontSp, lineHeight = fontSp)
+                )
+                .size.width.toFloat()
+                .coerceAtLeast(1f)
+        }
         val lineHeightPx = fontPx
         val random = remember { Random(System.currentTimeMillis()) }
 
@@ -69,20 +87,22 @@ fun Asciiquarium(
         val waves = remember { mutableStateListOf<Wave>() }
 
         // ---------- Bootstrap with initial sea + wave positions, then spawn fish below waves ----------
-        LaunchedEffect(widthPx, heightPx) {
+        LaunchedEffect(widthPx, heightPx, charW) {
             if (widthPx <= 0f || heightPx <= 0f) return@LaunchedEffect
 
-            // Compute the same initial sea level as the loop would at t=0
+            // initial sea level (t=0)
             val amp = 5f
             val skyBase = 20f
-            val skyBandHeight = skyBase + (sin(0.0).toFloat() * amp) // t=0
+            val skyBandHeight = skyBase + (sin(0.0).toFloat() * amp)
             seaLevelY = ((skyBandHeight * 4f) - 20f).roundToInt().toFloat()
 
-            // Create waves with fuzzy art
-            if (waves.isEmpty()) createWaves(waves, widthPx, random)
+            // Build waves to exactly fill screen width in columns
+            val cols = colsForWidth(widthPx, charW)
+            waves.clear()
+            createWaves(waves, cols, random)
 
-            // Position waves one line below sea and tighten around the center
-            val centerWaveY0 = seaLevelY - 0.5f * lineHeightPx + lineHeightPx // +1 line down
+            // position waves: tight, one line below sea
+            val centerWaveY0 = seaLevelY - 0.5f * lineHeightPx + lineHeightPx
             val waveOffset = 0.35f * lineHeightPx
             waves.getOrNull(0)?.y = centerWaveY0
             waves.getOrNull(1)?.y = centerWaveY0 - waveOffset
@@ -91,9 +111,8 @@ fun Asciiquarium(
                 waves.getOrNull(0)?.y, waves.getOrNull(1)?.y, waves.getOrNull(2)?.y
             ).maxOrNull() ?: centerWaveY0
 
-            // Define the underwater spawn band
-            val minFishYSpawn = bottomWaveY0 + 0.7f * lineHeightPx // just below waves
-            // Optionally keep fish a bit above the sand stripes
+            // underwater spawn band
+            val minFishYSpawn = bottomWaveY0 + 0.7f * lineHeightPx
             val sandStripeH = 10f
             val sandStripes = 8
             val sandTop = heightPx - sandStripeH * sandStripes
@@ -105,8 +124,19 @@ fun Asciiquarium(
             if (seaweedList.isEmpty()) createSeaweed(seaweedList, widthPx, random) // 1–6 lines
         }
 
+        // Rebuild wave strings when the number of columns changes (rotation/resize)
+        val cols = colsForWidth(widthPx, charW)
+        LaunchedEffect(cols) {
+            if (cols <= 0) return@LaunchedEffect
+            val densities = listOf(0.55f, 0.40f, 0.35f)
+            repeat(3) { i ->
+                if (waves.size <= i) waves += Wave("", 0f, 0f)
+                waves[i].art = randomWaveString(cols, densities[i], random)
+            }
+        }
+
         // Animation loop
-        LaunchedEffect(targetFps, widthPx, heightPx) {
+        LaunchedEffect(targetFps, widthPx, heightPx, charW) {
             if (targetFps <= 0) return@LaunchedEffect
             val frameNanos = 1_000_000_000L / targetFps
             while (isActive) {
@@ -136,7 +166,7 @@ fun Asciiquarium(
 
                 // Move entities and keep fish below waves
                 fishList.forEach { f ->
-                    f.move(widthPx)
+                    f.move(widthPx, charW)
                     val minUnderwaterY = bottomWaveY + 0.7f * lineHeightPx
                     if (f.y < minUnderwaterY) f.y = minUnderwaterY
                 }
@@ -229,8 +259,8 @@ private fun AsciiEntity(
         color = color,
         style = TextStyle(
             fontFamily = FontFamily.Monospace,
-            fontSize = with(density) { fontPx.toSp() },
-            lineHeight = with(density) { fontPx.toSp() }
+            fontSize = with(density) { (fontPx).toSp() },
+            lineHeight = with(density) { (fontPx).toSp() }
         ),
         softWrap = false,
         modifier = Modifier
@@ -248,15 +278,15 @@ private class Fish(
     speedX: Float,
     color: Color
 ) {
-    var x by mutableFloatStateOf(x)
-    var y by mutableFloatStateOf(y)
-    var speedX by mutableFloatStateOf(speedX)
+    var x by mutableStateOf(x)
+    var y by mutableStateOf(y)
+    var speedX by mutableStateOf(speedX)
     var color by mutableStateOf(color)
 
     fun currentArt(): String = if (speedX < 0f) flipArt(originalArt) else originalArt
-    fun move(width: Float) {
+    fun move(width: Float, charW: Float) {
         x += speedX
-        val w = textWidthGuess(originalArt)
+        val w = textWidthGuess(originalArt, charW)
         if (speedX > 0 && x > width) x = -w
         if (speedX < 0 && x < -w) x = width
         if (Random.nextFloat() < 0.001f) speedX = -speedX
@@ -270,9 +300,9 @@ private class Bubble(
     color: Color,
     val char: Char
 ) {
-    var x by mutableFloatStateOf(x)
-    var y by mutableFloatStateOf(y)
-    var speedY by mutableFloatStateOf(speedY)
+    var x by mutableStateOf(x)
+    var y by mutableStateOf(y)
+    var speedY by mutableStateOf(speedY)
     var color by mutableStateOf(color)
     fun move() { y -= speedY }
     fun updateColor(screenH: Float) {
@@ -287,7 +317,7 @@ private class Seaweed(
     val bottomOffsetPx: Float
 ) {
     var art by mutableStateOf(art)
-    var x by mutableFloatStateOf(x)
+    var x by mutableStateOf(x)
     private var lastTick = 0L
     fun move() {
         val now = System.currentTimeMillis()
@@ -310,8 +340,8 @@ private class Wave(
     y: Float
 ) {
     var art by mutableStateOf(art)
-    var x by mutableFloatStateOf(x)
-    var y by mutableFloatStateOf(y)
+    var x by mutableStateOf(x)
+    var y by mutableStateOf(y)
 
     fun move() {
         val arr = art.toCharArray()
@@ -358,8 +388,7 @@ private fun createBubbles(
         val y = rnd.nextFloat() * height
         val speedY = (0.6f + rnd.nextFloat())
         val c = chars.random(rnd)
-        val b = Bubble(x, y, speedY, bubbleBlue(((y / height) * 8f).toInt().coerceIn(0, 7)), c)
-        target += b
+        target += Bubble(x, y, speedY, bubbleBlue(((y / height) * 8f).toInt().coerceIn(0, 7)), c)
     }
 }
 
@@ -384,18 +413,22 @@ private fun createSeaweed(
 
 private fun createWaves(
     target: MutableList<Wave>,
-    width: Float,
+    cols: Int,
     rnd: Random
 ) {
-    fun randomWaveString(widthPx: Float, density: Float): String {
-        val cols = (widthPx / 12f).toInt().coerceAtLeast(1)
-        val arr = CharArray(cols) { if (rnd.nextFloat() < density) '~' else ' ' }
-        return String(arr)
-    }
-    target += Wave(randomWaveString(width, 0.55f), 0f, 0f) // center, denser
-    target += Wave(randomWaveString(width, 0.40f), 0f, 0f) // top
-    target += Wave(randomWaveString(width, 0.35f), 0f, 0f) // bottom
+    target.clear()
+    target += Wave(randomWaveString(cols, 0.55f, rnd), 0f, 0f) // center, denser
+    target += Wave(randomWaveString(cols, 0.40f, rnd), 0f, 0f) // top
+    target += Wave(randomWaveString(cols, 0.35f, rnd), 0f, 0f) // bottom
 }
+
+private fun randomWaveString(cols: Int, density: Float, rnd: Random): String {
+    val arr = CharArray(cols.coerceAtLeast(1)) { if (rnd.nextFloat() < density) '~' else ' ' }
+    return String(arr)
+}
+
+private fun colsForWidth(widthPx: Float, charW: Float): Int =
+    ceil(widthPx / charW).toInt().coerceAtLeast(1)
 
 private fun flipArt(art: String): String =
     art.lines().joinToString("\n") { line ->
@@ -411,8 +444,8 @@ private fun flipArt(art: String): String =
             .replace("TEMP_OP", ")")
     }
 
-private fun textWidthGuess(art: String): Float =
-    (art.lines().maxOfOrNull { it.length } ?: 1).toFloat() * 16f
+private fun textWidthGuess(art: String, charW: Float): Float =
+    (art.lines().maxOfOrNull { it.length } ?: 1).toFloat() * charW
 
 private fun randomFishColor(r: Random) = listOf(
     rgb(255, 69, 0), rgb(255, 215, 0), rgb(50, 205, 50), rgb(30, 144, 255),

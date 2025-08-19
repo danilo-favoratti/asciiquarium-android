@@ -13,3 +13,5 @@ See [Asciiquarium Javascript](https://github.com/danilo-favoratti/asciiquarium-j
 Check out the demo video:
 
 [Watch the video](https://youtu.be/ne4ZyrU-L3k)
+
+![Asciiquarium](https://github.com/danilo-favoratti/asciiquarium-android/blob/main/screenshot/screenshot.png?raw=true)
